@@ -35,9 +35,21 @@ const CONTRAST_MARKERS: &[&str] = &[
 ];
 
 const GENERIC_WEB_NOISE: &[&str] = &[
+    // Generic web/article boilerplate
     "article", "page", "site", "website", "click", "read", "more", "home", "search", "year",
     "years", "time", "data", "system", "research", "study", "paper", "report", "news", "http",
     "https", "html", "wiki", "wikipedia", "example",
+    // Query-matrix probe words injected during Phase 1 search
+    "advantage", "advantages", "breakthrough", "breakthroughs", "performance", "limitation",
+    "limitations", "risk", "risks", "failure", "bottleneck", "criticism", "mechanism",
+    "architecture", "works", "benchmark", "metric", "metrics", "unit", "economics", "comparison",
+    "alternative", "alternatives", "tradeoff", "tradeoffs",
+    // Common non-topical prose & discourse words
+    "however", "according", "including", "although", "despite", "because", "between", "through",
+    "during", "before", "after", "around", "about", "within", "without", "since", "often",
+    "many", "much", "several", "various", "different", "first", "second", "third", "also",
+    "well", "still", "already", "even", "just", "actually", "really", "company", "companies",
+    "people", "million", "billion", "percent", "using", "used", "based", "make", "made",
 ];
 
 /// Discovers new subtopics and tensions via Cascaded Pseudo-Relevance Feedback (PRF)
@@ -52,9 +64,10 @@ impl CascadedDiscovery {
             return Vec::new();
         }
 
+        let noise_tokens = tokenize_content(&GENERIC_WEB_NOISE.join(" "));
         let query_mask: HashSet<String> = tokenize_content(&docs[0].branch_query)
             .into_iter()
-            .chain(GENERIC_WEB_NOISE.iter().map(|s| (*s).to_string()))
+            .chain(noise_tokens)
             .collect();
 
         let mut fg_counts: HashMap<String, f32> = HashMap::new();
@@ -63,39 +76,45 @@ impl CascadedDiscovery {
 
         for doc in docs {
             let weight = (0.5 + doc.bm25_relevance).max(0.5);
-            let tokens: Vec<String> = tokenize_content(&doc.clean_text)
-                .into_iter()
-                .filter(|t| t.len() >= 4 && !t.chars().all(|c| c.is_ascii_digit()))
-                .collect();
-
             let mut seen_in_doc = HashSet::new();
 
-            // Unigrams
-            for tok in &tokens {
-                if query_mask.contains(tok) {
-                    continue;
-                }
-                *fg_counts.entry(tok.clone()).or_insert(0.0) += weight;
-                total_fg += weight;
-                if seen_in_doc.insert(tok.clone()) {
-                    *doc_freq.entry(tok.clone()).or_insert(0) += 1;
-                }
-            }
+            // Process sentence-by-sentence so bigrams never bridge unrelated sentences.
+            let raw_sentences = split_raw_sentences(&doc.clean_text);
+            let sentences = if raw_sentences.is_empty() {
+                vec![doc.clean_text.clone()]
+            } else {
+                raw_sentences
+            };
+            for sentence in sentences {
+                let tokens: Vec<String> = tokenize_content(&sentence)
+                    .into_iter()
+                    .filter(|t| t.len() >= 4 && !t.chars().all(|c| c.is_ascii_digit()))
+                    .collect();
 
-            // Technical bigrams
-            for pair in tokens.windows(2) {
-                let (a, b) = (&pair[0], &pair[1]);
-                if query_mask.contains(a) && query_mask.contains(b) {
-                    continue;
+                // Unigrams
+                for tok in &tokens {
+                    if query_mask.contains(tok) {
+                        continue;
+                    }
+                    *fg_counts.entry(tok.clone()).or_insert(0.0) += weight;
+                    total_fg += weight;
+                    if seen_in_doc.insert(tok.clone()) {
+                        *doc_freq.entry(tok.clone()).or_insert(0) += 1;
+                    }
                 }
-                if a == b {
-                    continue;
-                }
-                let bigram = format!("{a} {b}");
-                *fg_counts.entry(bigram.clone()).or_insert(0.0) += weight * 1.35;
-                total_fg += weight * 1.35;
-                if seen_in_doc.insert(bigram.clone()) {
-                    *doc_freq.entry(bigram).or_insert(0) += 1;
+
+                // Technical bigrams within sentence boundaries
+                for pair in tokens.windows(2) {
+                    let (a, b) = (&pair[0], &pair[1]);
+                    if query_mask.contains(a) || query_mask.contains(b) || a == b {
+                        continue;
+                    }
+                    let bigram = format!("{a} {b}");
+                    *fg_counts.entry(bigram.clone()).or_insert(0.0) += weight * 1.35;
+                    total_fg += weight * 1.35;
+                    if seen_in_doc.insert(bigram.clone()) {
+                        *doc_freq.entry(bigram).or_insert(0) += 1;
+                    }
                 }
             }
         }

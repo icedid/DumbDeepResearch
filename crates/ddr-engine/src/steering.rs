@@ -72,4 +72,31 @@ mod tests {
         assert_eq!(chosen[0].topic, "High");
         assert_eq!(chosen[1].topic, "Mid");
     }
+
+    #[test]
+    fn includes_exact_threshold_and_handles_empty_inputs() {
+        let policy = SteeringPolicy::new(2, 0.6);
+        assert!(policy.select_auto_branches(0, &[]).is_empty());
+        assert!(policy
+            .select_auto_branches(
+                3,
+                &[SuggestedBranch {
+                    topic: "Beyond Max".into(),
+                    query: "beyond max".into(),
+                    slot: FacetSlot::Exploratory,
+                    significance_score: 0.95,
+                }]
+            )
+            .is_empty());
+
+        let exact = SuggestedBranch {
+            topic: "Exact Edge".into(),
+            query: "exact edge".into(),
+            slot: FacetSlot::Quantitative,
+            significance_score: 0.6,
+        };
+        let chosen = policy.select_auto_branches(1, std::slice::from_ref(&exact));
+        assert_eq!(chosen.len(), 1);
+        assert_eq!(chosen[0].topic, "Exact Edge");
+    }
 }

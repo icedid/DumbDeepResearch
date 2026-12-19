@@ -73,3 +73,80 @@ impl ArtifactStore {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ddr_protocol::{FacetSlot, NodeStatus};
+    use uuid::Uuid;
+
+    fn sample_node(id: Uuid) -> KnowledgeNode {
+        KnowledgeNode {
+            id,
+            parent_id: None,
+            depth: 0,
+            topic: "Solid-state batteries".into(),
+            query: "solid state batteries".into(),
+            slot: FacetSlot::Exploratory,
+            status: NodeStatus::Complete,
+            prompt_override: None,
+            probe_reason: Some("CompletedQuotaMet".into()),
+            asymmetry_flag: None,
+            findings: Vec::new(),
+            suggested_branches: Vec::new(),
+            sources: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn noop_when_base_dir_is_none() {
+        let store = ArtifactStore::new(None);
+        let node = sample_node(Uuid::new_v4());
+        store.write_raw_dump(&node, &[]).await;
+        store.write_node_summary(&node).await;
+    }
+
+    #[tokio::test]
+    async fn writes_raw_dump_and_node_summary_json() {
+        let dir = std::env::temp_dir().join(format!("ddr-store-test-{}", Uuid::new_v4()));
+        let store = ArtifactStore::new(Some(dir.clone()));
+        let node_id = Uuid::new_v4();
+        let node = sample_node(node_id);
+        let doc = ScrapedDocument {
+            doc_id: Uuid::new_v4(),
+            node_id,
+            url: "https://example.edu/battery".into(),
+            root_domain: "example.edu".into(),
+            branch_query: node.query.clone(),
+            facet_slot: FacetSlot::Exploratory,
+            hop_depth: 0,
+            bm25_relevance: 0.912,
+            minhash_sig: vec![1, 2, 3],
+            dom_sha256: "f".repeat(64),
+            clean_text: "Sulfide electrolytes achieve 450 Wh/kg energy density.".into(),
+        };
+
+        store.write_raw_dump(&node, &[doc]).await;
+        store.write_node_summary(&node).await;
+
+        let raw_path = dir.join("raw").join(format!("{node_id}.txt"));
+        let raw_text = tokio::fs::read_to_string(&raw_path)
+            .await
+            .expect("raw dump should exist");
+        assert!(raw_text.contains("# Node: Solid-state batteries"));
+        assert!(raw_text.contains("https://example.edu/battery"));
+        assert!(raw_text.contains("BM25: 0.912"));
+        assert!(raw_text.contains("Sulfide electrolytes achieve 450 Wh/kg"));
+
+        let json_path = dir.join("nodes").join(format!("{node_id}.json"));
+        let json_text = tokio::fs::read_to_string(&json_path)
+            .await
+            .expect("node summary JSON should exist");
+        let parsed: KnowledgeNode =
+            serde_json::from_str(&json_text).expect("node summary must deserialize cleanly");
+        assert_eq!(parsed.id, node_id);
+        assert_eq!(parsed.topic, "Solid-state batteries");
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+}

@@ -1,12 +1,11 @@
+use crate::ollama::{json_f32, json_str, json_usize, OllamaClient};
 use ddr_crawler::metrics::tokenize_content;
 use ddr_crawler::ScrapedDocument;
 use ddr_protocol::{AtomicClaim, Polarity};
 use regex::Regex;
-use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
-use std::time::Duration;
-use tracing::debug;
+use tracing::{info, warn};
 use uuid::Uuid;
 
 const BULL_CUES: &[&str] = &[
@@ -134,58 +133,6 @@ struct CandidateSentence {
     polarity: Polarity,
     confidence: f32,
     subject: String,
-}
-
-#[derive(Serialize)]
-struct OllamaRequest<'a> {
-    model: &'a str,
-    prompt: String,
-    stream: bool,
-    format: &'a str,
-    options: OllamaOptions,
-}
-
-#[derive(Serialize)]
-struct OllamaOptions {
-    temperature: f32,
-}
-
-#[derive(Deserialize)]
-struct OllamaGenerateResponse {
-    response: String,
-}
-
-#[derive(Deserialize)]
-struct OllamaTagsResponse {
-    models: Vec<OllamaModelInfo>,
-}
-
-#[derive(Deserialize)]
-struct OllamaModelInfo {
-    name: String,
-}
-
-#[derive(Deserialize)]
-struct SlmClaimPayload {
-    #[serde(default)]
-    claims: Vec<SlmClaimItem>,
-}
-
-#[derive(Deserialize)]
-struct SlmClaimItem {
-    #[serde(default)]
-    subject: String,
-    statement: String,
-    #[serde(default)]
-    polarity: String,
-    #[serde(default)]
-    source_index: usize,
-    #[serde(default = "default_slm_conf")]
-    confidence: f32,
-}
-
-fn default_slm_conf() -> f32 {
-    0.85
 }
 
 fn split_sentences(text: &str) -> Vec<String> {
@@ -472,110 +419,214 @@ impl ClaimExtractor {
             .collect()
     }
 
-    /// Optional local 1B-3B/14B Micro-SLM extraction (via Ollama) using a strict JSON schema,
+    /// Optional local Micro-SLM extraction (via Ollama) using environment config,
     /// automatically falling back to `extract_algorithmic` if unavailable or invalid.
     pub async fn extract_via_slm(docs: &[ScrapedDocument], max_claims: usize) -> Vec<AtomicClaim> {
+        let client = OllamaClient::from_env();
+        Self::extract_via_slm_with_client(docs, max_claims, &client).await
+    }
+
+    /// Ollama-backed claim extraction parameterized by explicit endpoint and optional model override.
+    pub async fn extract_via_slm_with_config(
+        docs: &[ScrapedDocument],
+        max_claims: usize,
+        ollama_url: &str,
+        model_override: Option<&str>,
+    ) -> Vec<AtomicClaim> {
+        let client = OllamaClient::new(ollama_url, model_override.map(ToString::to_string));
+        Self::extract_via_slm_with_client(docs, max_claims, &client).await
+    }
+
+    /// Ollama-backed claim extraction using a shared `OllamaClient` (reusing HTTP pool and GPU semaphore).
+    pub async fn extract_via_slm_with_client(
+        docs: &[ScrapedDocument],
+        max_claims: usize,
+        client: &OllamaClient,
+    ) -> Vec<AtomicClaim> {
         if docs.is_empty() || max_claims == 0 {
             return Vec::new();
         }
+        if !client.is_configured() {
+            return Self::extract_algorithmic(docs, max_claims);
+        }
 
-        let base_url = std::env::var("DDR_OLLAMA_URL")
-            .unwrap_or_else(|_| "http://127.0.0.1:11434".to_string())
-            .trim_end_matches('/')
-            .to_string();
-
-        let client = match reqwest::Client::builder()
-            .timeout(Duration::from_secs(12))
-            .build()
-        {
-            Ok(c) => c,
-            Err(_) => return Self::extract_algorithmic(docs, max_claims),
-        };
-
-        let model = match resolve_ollama_model(&client, &base_url).await {
-            Some(m) => m,
-            None => return Self::extract_algorithmic(docs, max_claims),
-        };
+        let focus_query = docs
+            .first()
+            .map(|d| d.branch_query.trim())
+            .filter(|q| !q.is_empty())
+            .unwrap_or("the research topic");
 
         let mut context_blocks = Vec::new();
         for (idx, doc) in docs.iter().take(4).enumerate() {
-            let excerpt: String = doc.clean_text.chars().take(1200).collect();
+            let excerpt = build_salient_excerpt(&doc.clean_text, &doc.branch_query, 1800);
             context_blocks.push(format!("[SOURCE {idx}] ({})\n{}", doc.url, excerpt));
         }
 
         let prompt = format!(
-            "Extract up to {max_claims} atomic, verifiable factual claims from the sources below.\n\
+            "Extract up to {max_claims} atomic, verifiable factual claims relevant to: \"{focus_query}\".\n\
+             Each `statement` must be one concise factual sentence (<30 words) directly grounded in the sources.\n\
              Return ONLY valid JSON matching: {{\"claims\": [{{\"subject\": string, \"statement\": string, \"polarity\": \"Bull\"|\"Bear\"|\"NeutralMetric\", \"source_index\": integer, \"confidence\": number}}]}}.\n\
-             Balance affirmative (Bull), critical/risk (Bear), and numeric benchmark (NeutralMetric) claims.\n\n{}",
+             Balance affirmative/benefit (Bull), risk/limitation/cost (Bear), and numeric benchmark (NeutralMetric) claims.\n\n{}",
             context_blocks.join("\n\n")
         );
 
-        let req_body = OllamaRequest {
-            model: &model,
-            prompt,
-            stream: false,
-            format: "json",
-            options: OllamaOptions { temperature: 0.0 },
-        };
-
-        let Ok(resp) = client
-            .post(format!("{base_url}/api/generate"))
-            .json(&req_body)
-            .send()
+        let output = match client
+            .generate_json(&prompt, 0.0, 1536, "ClaimExtractor")
             .await
-        else {
-            debug!("Ollama request failed; falling back to algorithmic claim extractor");
+        {
+            Ok(out) => out,
+            Err(reason) => {
+                warn!(%reason, "Ollama claim extraction failed; falling back to algorithmic extractor");
+                return Self::extract_algorithmic(docs, max_claims);
+            }
+        };
+
+        let Some(items) = output.value.get("claims").and_then(|v| v.as_array()) else {
+            warn!(model = %output.model, "Ollama claim extraction missing `claims` array; falling back");
             return Self::extract_algorithmic(docs, max_claims);
         };
 
-        if !resp.status().is_success() {
-            return Self::extract_algorithmic(docs, max_claims);
-        }
-
-        let Ok(gen_resp) = resp.json::<OllamaGenerateResponse>().await else {
-            return Self::extract_algorithmic(docs, max_claims);
-        };
-
-        let Ok(payload) = serde_json::from_str::<SlmClaimPayload>(&gen_resp.response) else {
-            debug!("Ollama returned non-schema JSON; falling back to algorithmic extractor");
-            return Self::extract_algorithmic(docs, max_claims);
-        };
-
-        let parsed: Vec<AtomicClaim> = payload
-            .claims
-            .into_iter()
-            .filter(|c| !c.statement.trim().is_empty())
-            .take(max_claims)
-            .filter_map(|c| {
-                let doc = docs.get(c.source_index).or_else(|| docs.first())?;
-                let polarity = match c.polarity.trim().to_ascii_lowercase().as_str() {
-                    "bull" => Polarity::Bull,
-                    "bear" => Polarity::Bear,
-                    _ => Polarity::NeutralMetric,
-                };
+        let parsed: Vec<AtomicClaim> = items
+            .iter()
+            .filter_map(|item| {
+                let statement = json_str(item, "statement");
+                if statement.is_empty() {
+                    return None;
+                }
+                let raw_subject = json_str(item, "subject");
+                let raw_polarity = json_str(item, "polarity");
+                let source_index = json_usize(item, "source_index", 0);
+                let confidence = json_f32(item, "confidence", 0.85);
+                let doc = docs.get(source_index).or_else(|| docs.first())?;
                 Some(AtomicClaim {
                     id: Uuid::new_v4(),
                     source_url: doc.url.clone(),
                     dom_sha256: doc.dom_sha256.clone(),
-                    subject: if c.subject.trim().is_empty() {
+                    subject: if raw_subject.is_empty() {
                         doc.branch_query.clone()
                     } else {
-                        c.subject
+                        raw_subject
                     },
-                    statement: c.statement.trim().to_string(),
-                    polarity,
-                    confidence: c.confidence.clamp(0.1, 1.0),
+                    statement,
+                    polarity: parse_slm_polarity(&raw_polarity),
+                    confidence: if confidence.is_finite() {
+                        confidence.clamp(0.1, 1.0)
+                    } else {
+                        0.85
+                    },
                     cluster_id: None,
                     is_selected: true,
                 })
             })
+            .take(max_claims)
             .collect();
 
         if parsed.is_empty() {
+            warn!(model = %output.model, "Ollama claim extraction produced 0 valid claims; falling back");
             Self::extract_algorithmic(docs, max_claims)
         } else {
+            info!(
+                model = %output.model,
+                claims = parsed.len(),
+                elapsed_ms = output.elapsed_ms,
+                "Ollama ClaimExtractor extracted atomic claims"
+            );
             parsed
         }
+    }
+}
+
+fn parse_slm_polarity(raw: &str) -> Polarity {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.starts_with("bull")
+        || lower.starts_with("positive")
+        || lower.starts_with("affirm")
+        || lower == "pro"
+    {
+        Polarity::Bull
+    } else if lower.starts_with("bear")
+        || lower.starts_with("negative")
+        || lower.starts_with("risk")
+        || lower.starts_with("crit")
+        || lower == "con"
+    {
+        Polarity::Bear
+    } else {
+        Polarity::NeutralMetric
+    }
+}
+
+/// Builds a compact excerpt mixing the document lead and the highest-signal sentences
+/// (empirical metrics, contrast cues, and query relevance) so long pages don't lose deep facts.
+fn build_salient_excerpt(clean_text: &str, query: &str, max_chars: usize) -> String {
+    if clean_text.chars().count() <= max_chars {
+        return clean_text.to_string();
+    }
+
+    let lead_budget = (max_chars * 4) / 10;
+    let lead: String = clean_text.chars().take(lead_budget).collect();
+    let remaining_budget = max_chars.saturating_sub(lead.chars().count() + 6);
+    if remaining_budget < 120 {
+        return lead;
+    }
+
+    let query_tokens: HashSet<String> = tokenize_content(query).into_iter().collect();
+    let mut ranked: Vec<(usize, f32, String)> = split_sentences(clean_text)
+        .into_iter()
+        .enumerate()
+        .filter(|(_, s)| !lead.contains(s.as_str()))
+        .map(|(idx, s)| {
+            let tokens = tokenize_content(&s);
+            let overlap = if query_tokens.is_empty() {
+                0.0
+            } else {
+                tokens
+                    .iter()
+                    .filter(|t| query_tokens.contains(t.as_str()))
+                    .count() as f32
+                    / query_tokens.len() as f32
+            };
+            let metric = if has_empirical_metric(&s) { 0.45 } else { 0.0 };
+            let hearst = if has_hearst_predicate(&s) { 0.2 } else { 0.0 };
+            let lower = s.to_ascii_lowercase();
+            let contrast = if lower.contains("however")
+                || lower.contains("despite")
+                || lower.contains("challenge")
+                || lower.contains("cost")
+                || lower.contains("risk")
+                || lower.contains("limitation")
+            {
+                0.25
+            } else {
+                0.0
+            };
+            (idx, overlap * 0.4 + metric + hearst + contrast, s)
+        })
+        .collect();
+
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let mut chosen: Vec<(usize, String)> = Vec::new();
+    let mut used_chars = 0usize;
+    for (idx, _, sent) in ranked {
+        let len = sent.chars().count() + 1;
+        if used_chars + len > remaining_budget {
+            continue;
+        }
+        used_chars += len;
+        chosen.push((idx, sent));
+    }
+    chosen.sort_by_key(|(idx, _)| *idx);
+
+    if chosen.is_empty() {
+        clean_text.chars().take(max_chars).collect()
+    } else {
+        let tail = chosen
+            .into_iter()
+            .map(|(_, s)| s)
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!("{lead}\n...\n{tail}")
     }
 }
 
@@ -614,34 +665,6 @@ fn select_mmr_candidate(
     best_idx
 }
 
-async fn resolve_ollama_model(client: &reqwest::Client, base_url: &str) -> Option<String> {
-    if let Ok(explicit) = std::env::var("DDR_OLLAMA_MODEL") {
-        if !explicit.trim().is_empty() {
-            return Some(explicit);
-        }
-    }
-
-    let resp = client
-        .get(format!("{base_url}/api/tags"))
-        .timeout(Duration::from_millis(1200))
-        .send()
-        .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-
-    let tags = resp.json::<OllamaTagsResponse>().await.ok()?;
-    if let Some(preferred) = tags
-        .models
-        .iter()
-        .find(|m| m.name.contains("qwen2.5") || m.name.contains("qwen3"))
-    {
-        return Some(preferred.name.clone());
-    }
-    tags.models.first().map(|m| m.name.clone())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -673,5 +696,137 @@ mod tests {
         assert!(claims.iter().any(|c| c.polarity == Polarity::Bull));
         assert!(claims.iter().any(|c| c.polarity == Polarity::Bear));
         assert!(claims.iter().all(|c| c.dom_sha256 == "c".repeat(64)));
+    }
+
+    #[tokio::test]
+    async fn slm_extractor_parses_flexible_ollama_json_and_salient_excerpts() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let seen_body = Arc::new(Mutex::new(String::new()));
+        let seen_ref = Arc::clone(&seen_body);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut expected_total: Option<usize> = None;
+                loop {
+                    let Ok(n) = stream.read(&mut chunk).await else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                    let req_str = String::from_utf8_lossy(&raw);
+                    if let Some(hdr_end) = req_str.find("\r\n\r\n") {
+                        if expected_total.is_none() {
+                            let cl = req_str[..hdr_end]
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            expected_total = Some(hdr_end + 4 + cl);
+                        }
+                        if raw.len() >= expected_total.unwrap_or(0) {
+                            break;
+                        }
+                    }
+                }
+                let req = String::from_utf8_lossy(&raw).to_string();
+                let resp_body = if req.starts_with("GET /api/tags") {
+                    serde_json::json!({
+                        "models": [
+                            { "name": "qwen2.5-coder:14b" },
+                            { "name": "qwen3:14b" }
+                        ]
+                    })
+                    .to_string()
+                } else {
+                    if let Some((_, body)) = req.split_once("\r\n\r\n") {
+                        *seen_ref.lock().unwrap() = body.to_string();
+                    }
+                    let inner = serde_json::json!({
+                        "claims": [
+                            {
+                                "subject": "Sulfide Electrolyte",
+                                "statement": "Sulfide electrolytes reach 12 mS/cm conductivity at room temperature.",
+                                "polarity": "NeutralMetric",
+                                "source_index": "0",
+                                "confidence": "0.93"
+                            },
+                            {
+                                "subject": "Dendrite Risk",
+                                "statement": "Lithium dendrites penetrate grain boundaries at high current density.",
+                                "polarity": "Bearish",
+                                "source_index": 0,
+                                "confidence": 0.91
+                            }
+                        ]
+                    });
+                    serde_json::json!({
+                        "response": inner.to_string(),
+                        "done_reason": "stop"
+                    })
+                    .to_string()
+                };
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = stream.write_all(http_resp.as_bytes()).await;
+            }
+        });
+
+        let padding = "Historical background details on early nineteenth century experiments without quantitative data. ".repeat(14);
+        let deep_fact = "Measured ionic conductivity reached 12 mS/cm across 900 cycles, however dendrite growth causes short circuits.";
+        let doc = ScrapedDocument {
+            doc_id: Uuid::new_v4(),
+            node_id: Uuid::new_v4(),
+            url: "https://example.edu/ssb".into(),
+            root_domain: "example.edu".into(),
+            branch_query: "solid state batteries".into(),
+            facet_slot: FacetSlot::Mechanistic,
+            hop_depth: 0,
+            bm25_relevance: 0.9,
+            minhash_sig: compute_minhash("solid state batteries", 64),
+            dom_sha256: "e".repeat(64),
+            clean_text: format!(
+                "Solid-state batteries replace liquid electrolytes with solid ion conductors. {padding} {deep_fact}"
+            ),
+        };
+
+        let client = OllamaClient::new(format!("http://{addr}"), None);
+        let claims = ClaimExtractor::extract_via_slm_with_client(&[doc], 6, &client).await;
+
+        assert_eq!(claims.len(), 2);
+        assert_eq!(claims[0].subject, "Sulfide Electrolyte");
+        assert_eq!(claims[0].polarity, Polarity::NeutralMetric);
+        assert!((claims[0].confidence - 0.93).abs() < 0.01);
+        assert_eq!(claims[1].polarity, Polarity::Bear);
+
+        let body_json: serde_json::Value =
+            serde_json::from_str(&seen_body.lock().unwrap()).expect("valid request body");
+        assert_eq!(body_json["model"], "qwen3:14b");
+        assert_eq!(body_json["think"], false);
+        assert_eq!(body_json["keep_alive"], "10m");
+        assert!(body_json["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("12 mS/cm across 900 cycles"));
+
+        server.abort();
     }
 }

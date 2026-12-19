@@ -165,6 +165,94 @@ impl DomCleaner {
         None
     }
 
+    /// Extracts meaningful section headings (`<h1>`, `<h2>`, `<h3>`) from evidential
+    /// content areas, stripping navigation/footer boilerplate and generic section labels.
+    pub fn extract_headings(raw_html: &str) -> Vec<String> {
+        if raw_html.trim().is_empty() {
+            return Vec::new();
+        }
+
+        let evidential_html = rewrite_str(
+            raw_html,
+            RewriteStrSettings::new().append_element_content_handler(element!(
+                "script, style, noscript, nav, footer, header, aside, .sidebar, .comments, #nav, #footer, #header, #toc, .toc",
+                |el| {
+                    el.remove();
+                    Ok(())
+                }
+            )),
+        )
+        .unwrap_or_else(|_| raw_html.to_string());
+
+        let collected: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let active_idx: Rc<RefCell<Option<usize>>> = Rc::new(RefCell::new(None));
+
+        let c_elem = Rc::clone(&collected);
+        let idx_elem = Rc::clone(&active_idx);
+        let c_text = Rc::clone(&collected);
+        let idx_text = Rc::clone(&active_idx);
+
+        let _ = rewrite_str(
+            &evidential_html,
+            RewriteStrSettings::new()
+                .append_element_content_handler(element!("h1, h2, h3", |_| {
+                    let mut list = c_elem.borrow_mut();
+                    let pos = list.len();
+                    list.push(String::new());
+                    *idx_elem.borrow_mut() = Some(pos);
+                    Ok(())
+                }))
+                .append_element_content_handler(text!("h1, h2, h3", |chunk| {
+                    let pos_opt = *idx_text.borrow();
+                    if let Some(pos) = pos_opt {
+                        if let Some(item) = c_text.borrow_mut().get_mut(pos) {
+                            item.push_str(chunk.as_str());
+                        }
+                    }
+                    Ok(())
+                })),
+        );
+
+        const BOILERPLATE_HEADINGS: &[&str] = &[
+            "contents",
+            "table of contents",
+            "references",
+            "external links",
+            "see also",
+            "further reading",
+            "bibliography",
+            "notes",
+            "navigation",
+            "navigation menu",
+            "related articles",
+            "share this",
+            "comments",
+        ];
+
+        let mut seen = HashSet::new();
+        let mut headings = Vec::new();
+
+        for raw in collected.borrow().iter() {
+            let clean = normalize_whitespace(raw);
+            let clean = clean.trim_end_matches("[edit]").trim().to_string();
+            let lower = clean.to_ascii_lowercase();
+            if clean.len() < 4
+                || clean.len() > 100
+                || BOILERPLATE_HEADINGS.contains(&lower.as_str())
+            {
+                continue;
+            }
+            if seen.insert(lower) {
+                headings.push(clean);
+            }
+            if headings.len() >= 16 {
+                break;
+            }
+        }
+
+        headings
+    }
+
     /// Extracts outbound citation links strictly from evidential containers
     /// (`<article>`, `<main>`, `<sup>`, `.references`, `section`, `p`).
     pub fn harvest_citation_links(raw_html: &str) -> Vec<Url> {
@@ -346,5 +434,34 @@ mod tests {
         assert_eq!(links.len(), 2);
         assert!(links.iter().any(|u| u.as_str().contains("arxiv.org/pdf")));
         assert!(links.iter().any(|u| u.as_str().contains("energy.gov")));
+    }
+
+    #[test]
+    fn extracts_meaningful_headings_ignoring_boilerplate() {
+        let html = r#"
+        <html>
+          <body>
+            <nav><h2>Navigation Menu</h2></nav>
+            <article>
+              <h1>Solid-State Batteries</h1>
+              <h2><span>Thermal</span> <span>Runaway Limits</span><span>[edit]</span></h2>
+              <p>Body paragraph text that should not become a heading.</p>
+              <h3>Sulfide Electrolyte Manufacturing</h3>
+              <h2>References</h2>
+            </article>
+            <footer><h3>Related Articles</h3></footer>
+          </body>
+        </html>
+        "#;
+
+        let headings = DomCleaner::extract_headings(html);
+        assert_eq!(
+            headings,
+            vec![
+                "Solid-State Batteries",
+                "Thermal Runaway Limits",
+                "Sulfide Electrolyte Manufacturing",
+            ]
+        );
     }
 }

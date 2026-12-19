@@ -13,8 +13,34 @@ use ddr_protocol::{AuditDossier, EngineBroadcast, ExecutionMode, KnowledgeNode};
 use serde::Serialize;
 use tokio::sync::broadcast;
 use tower_http::cors::CorsLayer;
+use tracing::info;
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
+
+fn load_dotenv_if_present() {
+    let Ok(contents) = std::fs::read_to_string(".env") else {
+        return;
+    };
+    for raw_line in contents.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").unwrap_or(line);
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .to_string();
+        if !key.is_empty() && std::env::var_os(key).is_none() {
+            std::env::set_var(key, val);
+        }
+    }
+}
 
 #[derive(Serialize)]
 struct SessionConfigDto {
@@ -80,12 +106,23 @@ pub fn build_router(coordinator: ResearchCoordinator) -> Router {
 
 #[tokio::main]
 async fn main() {
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("info,ddr_engine=debug,ddr_crawler=debug"));
+    load_dotenv_if_present();
+
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        EnvFilter::new("info,ddr_engine=debug,ddr_knowledge=debug,ddr_crawler=debug")
+    });
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
     let (broadcast_tx, _) = broadcast::channel::<EngineBroadcast>(256);
     let coordinator = ResearchCoordinator::new(broadcast_tx);
+    info!(
+        use_ollama = coordinator.config.use_ollama,
+        ollama_url = %coordinator.config.ollama_url,
+        ollama_model = ?coordinator.config.ollama_model,
+        search_endpoint = %coordinator.config.search_endpoint,
+        data_dir = ?coordinator.config.data_dir,
+        "Initialized DDR ResearchCoordinator"
+    );
     let app = build_router(coordinator);
 
     let bind_addr =

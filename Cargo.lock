@@ -286,6 +286,7 @@ dependencies = [
  "ddr-crawler",
  "ddr-knowledge",
  "ddr-protocol",
+ "reqwest",
  "serde",
  "serde_json",
  "tokio",

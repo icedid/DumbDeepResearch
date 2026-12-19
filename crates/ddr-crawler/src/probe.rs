@@ -74,6 +74,7 @@ pub struct SearchProbe {
     pub accepted_docs: usize,
     pub accumulated_metrics: usize,
     pub metric_quota: usize,
+    pub min_quota_docs: usize,
     pub status: ProbeStatus,
 }
 
@@ -90,8 +91,15 @@ impl SearchProbe {
             accepted_docs: 0,
             accumulated_metrics: 0,
             metric_quota: DEFAULT_METRIC_QUOTA,
+            min_quota_docs: MIN_QUOTA_DOCS,
             status: ProbeStatus::Active,
         }
+    }
+
+    /// Overrides the minimum number of accepted documents required before `CompletedQuotaMet` stops the probe.
+    pub fn with_min_quota_docs(mut self, min_docs: usize) -> Self {
+        self.min_quota_docs = min_docs.max(1);
+        self
     }
 
     /// Evaluates the 5 deterministic circuit breakers to decide if the Knowledge Node has reached its end.
@@ -138,7 +146,8 @@ impl SearchProbe {
         self.accepted_docs += 1;
         self.accumulated_metrics += count_empirical_metrics(&doc.clean_text).max(1);
 
-        if self.accumulated_metrics >= self.metric_quota && self.accepted_docs >= MIN_QUOTA_DOCS {
+        if self.accumulated_metrics >= self.metric_quota && self.accepted_docs >= self.min_quota_docs
+        {
             self.status = ProbeStatus::CompletedQuotaMet;
         } else {
             self.status = ProbeStatus::Active;
